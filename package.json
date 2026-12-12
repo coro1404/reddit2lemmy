@@ -1,0 +1,14 @@
+{
+  "name": "reddit2lemmy",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Lokale Oberfläche, um Subreddit- und Feed-Beiträge einzeln oder gesammelt nach Lemmy zu übernehmen.",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "test": "node --test server/*.test.js"
+  }
+}

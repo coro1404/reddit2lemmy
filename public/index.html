@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>reddit2lemmy</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <div id="shell">
+    <header>
+      <div class="stripe"></div>
+      <div class="top">
+        <div class="brand">
+          <p class="kicker">Reddit nach Lemmy</p>
+          <h1>reddit2lemmy</h1>
+        </div>
+        <p id="mode-banner" class="mode" data-mode="dry">Trockenlauf. Es wird nichts veröffentlicht. Vorhandene Kennungen werden trotzdem erkannt.</p>
+        <div class="top-actions">
+          <button id="cancel-job" class="btn btn-ghost" type="button" hidden>Abbrechen</button>
+          <button id="log-toggle" class="btn btn-ghost" type="button">Protokoll</button>
+          <button id="dry-run" class="dry" type="button" aria-pressed="true">Trockenlauf an</button>
+        </div>
+      </div>
+    </header>
+    <div id="workspace">
+      <form id="settings" class="side">
+        <section class="block">
+          <h2>Quelle</h2>
+          <div class="field-gap">
+            <label>
+              <span class="label">Feed</span>
+              <input id="feed" class="field" name="feed" placeholder="https://example.com/feed.xml" inputmode="url" autocapitalize="off" spellcheck="false">
+            </label>
+            <label>
+              <span class="label">Anzahl</span>
+              <input id="limit" class="field" name="limit" type="number" min="1" max="200" value="25">
+            </label>
+            <button id="scan-btn" class="btn btn-block" type="submit">Feed lesen</button>
+            <p class="hint">Eine RSS- oder Atom-Adresse. Ein Subreddit-Name wird zur öffentlichen Reddit-Liste. Dabei wird nichts veröffentlicht.</p>
+          </div>
+        </section>
+
+        <section class="block">
+          <h2>Ziel</h2>
+          <div class="field-gap">
+            <label>
+              <span class="label">Lemmy-Server</span>
+              <input id="lemmy-server" class="field" name="lemmyServer" placeholder="https://lemmy.example" inputmode="url" autocapitalize="off" spellcheck="false">
+            </label>
+            <div class="row-2">
+              <label>
+                <span class="label">Benutzername</span>
+                <input id="lemmy-username" class="field" name="username" autocomplete="username">
+              </label>
+              <label>
+                <span class="label label-row"><span>Passwort</span><button id="clear-lemmy-password" class="link-btn" type="button" hidden>Löschen</button></span>
+                <input id="lemmy-password" class="field" name="password" type="password" autocomplete="current-password">
+              </label>
+            </div>
+            <label>
+              <span class="label">2FA-Code, falls nötig</span>
+              <input id="lemmy-totp" class="field" inputmode="numeric" autocomplete="one-time-code" placeholder="wird nicht gespeichert">
+            </label>
+            <label>
+              <span class="label">Community, das Forum</span>
+              <input id="lemmy-community" class="field" placeholder="asklemmy oder eine Adresse /c/name" autocapitalize="off" spellcheck="false">
+            </label>
+            <select id="community-picker" class="field" hidden></select>
+            <button id="check-btn" class="btn btn-ghost btn-block" type="button">Verbindung prüfen</button>
+            <p id="check-result" class="hint" aria-live="polite"></p>
+          </div>
+        </section>
+
+        <section class="block">
+          <h2>Übernahme</h2>
+          <div class="field-gap">
+            <label class="checkline">
+              <input id="rehost" type="checkbox" checked>
+              <span>Bilder aus dem Feed auf die Lemmy-Instanz kopieren.</span>
+            </label>
+            <label class="checkline">
+              <input id="include-comments" type="checkbox">
+              <span>Kommentare mitnehmen, nur bei Reddit-Einträgen und einer echten Veröffentlichung.</span>
+            </label>
+            <label>
+              <span class="label">Kommentarlimit</span>
+              <input id="comment-limit" class="field" type="number" min="0" max="40" value="20">
+            </label>
+            <p class="hint">Dieselbe Kennung wird pro Community nur einmal veröffentlicht. Das Verzeichnis liegt lokal in <code class="kid">data/</code>.</p>
+          </div>
+        </section>
+
+        <section class="block">
+          <h2>Mitlauf</h2>
+          <div class="field-gap">
+            <p class="hint">Alle 5 Minuten wird derselbe Feed geprüft. Veröffentlicht werden nur Einträge aus diesem Fenster, nicht die gespeicherte Liste und keine älteren Einträge.</p>
+            <button id="watch-toggle" class="btn btn-block" type="button" aria-pressed="false">Mitlauf starten</button>
+            <p id="watch-status" class="hint">Gestoppt.</p>
+          </div>
+        </section>
+
+        <details id="reddit-auth">
+          <summary>Reddit-Kommentare, optional</summary>
+          <div class="field-gap">
+            <p class="hint">Unter reddit.com/prefs/apps eine Anwendung vom Typ „script“ anlegen. Die kurze ID steht unter dem Namen, das Secret daneben. Benutzername und Passwort nur eintragen, wenn die anonyme App-Anmeldung abgelehnt wird.</p>
+            <label>
+              <span class="label">App-ID</span>
+              <input id="reddit-client-id" class="field" autocapitalize="off" spellcheck="false" autocomplete="off">
+            </label>
+            <label>
+              <span class="label label-row"><span>App-Secret</span><button id="clear-reddit-secret" class="link-btn" type="button" hidden>Löschen</button></span>
+              <input id="reddit-client-secret" class="field" type="password" autocomplete="off">
+            </label>
+            <div class="row-2">
+              <label>
+                <span class="label">Reddit-Name</span>
+                <input id="reddit-username" class="field" autocomplete="off">
+              </label>
+              <label>
+                <span class="label label-row"><span>Reddit-Passwort</span><button id="clear-reddit-password" class="link-btn" type="button" hidden>Löschen</button></span>
+                <input id="reddit-password" class="field" type="password" autocomplete="off">
+              </label>
+            </div>
+            <label>
+              <span class="label">User-Agent</span>
+              <input id="user-agent" class="field" spellcheck="false">
+            </label>
+          </div>
+        </details>
+      </form>
+
+      <section class="main" id="list-scroll">
+        <div class="main-head">
+          <div class="tabs" role="tablist">
+            <button id="tab-posts" class="tab" type="button" role="tab" aria-selected="true">Beiträge</button>
+            <button id="tab-history" class="tab" type="button" role="tab" aria-selected="false">Verlauf</button>
+          </div>
+          <p id="batch-label" class="batch">Noch keine Suche.</p>
+          <div class="toolbar">
+            <input id="query" class="field grow" type="search" placeholder="Titel, Autor oder Kennung" aria-label="Beiträge filtern">
+            <div class="chips" id="filters">
+              <button class="chip" type="button" data-filter="all" aria-pressed="true">Alle</button>
+              <button class="chip" type="button" data-filter="fresh" aria-pressed="false">Neu</button>
+              <button class="chip" type="button" data-filter="transferred" aria-pressed="false">Übernommen</button>
+              <button class="chip" type="button" data-filter="failed" aria-pressed="false">Fehler</button>
+            </div>
+          </div>
+          <div class="toolbar">
+            <label class="checkline">
+              <input id="select-all" type="checkbox">
+              <span>Sichtbare auswählen</span>
+            </label>
+            <button id="transfer-selected" class="btn btn-dry" type="button">Auswahl prüfen (0)</button>
+            <button id="transfer-fresh" class="btn btn-dry" type="button">Alle neuen prüfen (0)</button>
+            <button id="transfer-failed" class="btn btn-ghost" type="button" hidden>Fehlgeschlagene wiederholen</button>
+          </div>
+        </div>
+        <div id="posts-view">
+          <div id="posts" class="list"></div>
+        </div>
+        <div id="history-view" hidden>
+          <div id="history" class="history"></div>
+        </div>
+        <div id="statusbar">
+          <p id="statusline" aria-live="polite">Bereit. Trockenlauf ist an.</p>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <div id="log-backdrop"></div>
+  <aside id="log-panel" aria-label="Protokoll">
+    <div class="log-head">
+      <h2>Protokoll</h2>
+      <div class="log-head-actions">
+        <div class="chips" role="tablist" aria-label="Protokoll-Ansicht">
+          <button id="log-tab-job" class="chip" type="button" role="tab" aria-selected="true" aria-pressed="true">Auftrag</button>
+          <button id="log-tab-watch" class="chip" type="button" role="tab" aria-selected="false" aria-pressed="false">Mitlauf</button>
+        </div>
+        <button id="log-close" class="btn btn-ghost btn-small" type="button">Schließen</button>
+      </div>
+    </div>
+    <ol id="log-list"></ol>
+  </aside>
+
+  <div id="modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <h2 id="modal-title">Wirklich veröffentlichen?</h2>
+      <p id="modal-text"></p>
+      <div class="modal-actions">
+        <button id="modal-cancel" class="btn btn-ghost" type="button">Abbrechen</button>
+        <button id="modal-confirm" class="btn btn-coral" type="button">Jetzt veröffentlichen</button>
+      </div>
+    </div>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

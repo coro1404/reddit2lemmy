@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+
+# Runtime state & databases
+data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# Environment & secrets (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+config.json
+*.pem
+*.key
+
+# Logs & temporary files
+*.log
+*.tmp
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

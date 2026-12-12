@@ -1,0 +1,14 @@
+services:
+  reddit2lemmy:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: 4173
+      DATA_DIR: /app/data
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${HOST_PORT:-4173}:4173"
+    volumes:
+      - ./data:/app/data

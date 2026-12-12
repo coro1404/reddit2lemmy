@@ -1,0 +1,14 @@
+.git
+.gitignore
+.DS_Store
+.env
+.env.*
+data
+node_modules
+deploy.sh
+README.md
+compose.yaml
+Dockerfile
+.dockerignore
+server/*.test.js
+*.log
