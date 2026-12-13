@@ -203,7 +203,9 @@ export function postsFromAtom(xml, fallbackSubreddit) {
     if (article && hasText && !selftext.includes(article)) selftext = `${selftext}\n\n[link](${article})`;
     const publishedAt = Date.parse(tag(block, "published"));
     const updatedAt = Date.parse(tag(block, "updated"));
-    const stamp = Number.isFinite(publishedAt) ? publishedAt : updatedAt;
+    const validPublished = Number.isFinite(publishedAt) && publishedAt > 0;
+    const validUpdated = Number.isFinite(updatedAt) && updatedAt > 0;
+    const stamp = validPublished ? publishedAt : (validUpdated ? updatedAt : 0);
     const author = tag(block, "name").replace(/^\/u\//, "");
     const category = attr(block, "category", "term");
     posts.push({

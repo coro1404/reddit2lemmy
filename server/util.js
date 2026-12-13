@@ -34,13 +34,46 @@ export function isEntryId(value) {
 
 export function entryId(raw, link = "") {
   const source = String(raw || "").trim();
+  const resolved = redditPostUrl(link) || redditPostUrl(source);
   const fullname = source.match(/(?:^|\/)t3_([a-z0-9]+)(?:\/|$)/i);
   if (fullname) return `t3_${fullname[1].toLowerCase()}`;
-  const comments = `${source} ${link}`.match(/\/comments\/([a-z0-9]+)\//i);
+  const comments = `${source} ${resolved} ${link}`.match(/\/comments\/([a-z0-9]+)(?:\/|$)/i);
   if (comments) return `t3_${comments[1].toLowerCase()}`;
   const key = source || String(link || "").trim();
   if (!key) return "";
   return `f_${createHash("sha256").update(key).digest("hex").slice(0, 20)}`;
+}
+
+const TRACKING_PARAM = /^(?:utm_.*|fbclid|gclid|mc_cid|mc_eid|ref|ref_src|rct|sa|usg)$/i;
+
+function canonicalLink(raw) {
+  const reddit = redditPostUrl(raw);
+  if (reddit) return reddit;
+  const text = String(raw || "").trim();
+  if (!text) return "";
+  try {
+    const url = new URL(text);
+    if (!/^https?:$/i.test(url.protocol)) return "";
+    url.hash = "";
+    for (const key of [...url.searchParams.keys()]) {
+      if (TRACKING_PARAM.test(key)) url.searchParams.delete(key);
+    }
+    url.searchParams.sort();
+    return url.href;
+  } catch {
+    return "";
+  }
+}
+
+export function watchChecksum(post) {
+  const id = String(post?.redditId || "").trim().toLowerCase();
+  if (/^t3_[a-z0-9]+$/.test(id)) {
+    return createHash("sha256").update(`reddit:${id}`).digest("hex");
+  }
+  const link = canonicalLink(post?.permalink || "") || canonicalLink(post?.url || "");
+  const title = cleanTitle(post?.title || "").toLowerCase();
+  const basis = link ? `url:${link}|title:${title}` : `id:${id}|title:${title}`;
+  return createHash("sha256").update(basis).digest("hex");
 }
 
 export function markerFor(redditId) {

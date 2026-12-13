@@ -11,8 +11,9 @@ import {
   recoverPending,
   rememberPosts,
   saveScan,
+  writeMeta,
 } from "./store.js";
-import { createWatch, cutoffSeconds, selectRecentPosts } from "./watch.js";
+import { createWatch, selectUnseenPosts } from "./watch.js";
 import { createRateState, runTransfer } from "./transfer.js";
 import { limitsFromSite } from "./lemmy.js";
 import { parseFeed } from "./feed.js";
@@ -28,6 +29,7 @@ import {
   redditPostUrl,
   resolveFeed,
   shouldRehost,
+  watchChecksum,
 } from "./util.js";
 
 function sample(id, extra = {}) {
@@ -489,47 +491,150 @@ test("RSS nutzt das Veröffentlichungsdatum, nicht eine spätere Änderung", () 
   assert.equal(posts[0].createdUtc, Math.trunc(Date.parse("2020-01-01T00:00:00+00:00") / 1000));
 });
 
-test("der Mitlauf nimmt nur RSS-Beiträge aus dem letzten Fenster", async () => {
+test("der Mitlauf merkt beim Erststart den Ausgangsstand und postet neue Einträge unabhängig vom Datum", async () => {
   const now = Date.parse("2026-11-07T21:00:00Z");
-  const cutoff = cutoffSeconds(now, null);
-  assert.equal(cutoff, Math.floor((now - 5 * 60 * 1000) / 1000));
-  assert.equal(cutoffSeconds(now, now - 60 * 1000), Math.floor((now - 60 * 1000) / 1000));
-  assert.equal(cutoffSeconds(now, now - 30 * 60 * 1000), cutoff);
-
-  const fresh = sample("t3_fresh", { createdUtc: cutoff + 30 });
-  const stale = sample("t3_stale", { createdUtc: cutoff - 120 });
-  assert.deepEqual(selectRecentPosts([fresh, stale, sample("t3_pin", { stickied: true, createdUtc: cutoff + 10 })], cutoff).map((post) => post.redditId), ["t3_fresh"]);
-
   const db = openStore(":memory:");
-  saveScan(db, [sample("t3_backlog", { createdUtc: cutoff - 86400 }), sample("t3_keep")]);
+  const feedUrl = "https://www.reddit.com/r/garten/new.rss";
+  const initialOld = sample("t3_baseline", { createdUtc: 1700000000 });
+  const pinned = sample("t3_pin", { stickied: true, createdUtc: 0 });
+  const zeroDateNew = sample("t3_zerodate", { createdUtc: 0, seenUtc: 0 });
+  const delayedNew = sample("t3_delayed", { createdUtc: Math.floor(now / 1000) - 7200, seenUtc: 0 });
   const seen = [];
+  let feedItems = [initialOld, pinned];
+  let tickCount = 0;
+
   const watch = createWatch({
     db,
     getConfig: () => config({ subreddit: "garten", dryRun: true }),
-    now: () => now,
-    intervalMs: 60_000,
-    fetchRss: async () => ({ posts: [fresh, stale] }),
+    now: () => now + tickCount * 5 * 60 * 1000,
+    intervalMs: 25,
+    fetchRss: async () => {
+      tickCount += 1;
+      return { posts: feedItems };
+    },
     transfer: async ({ body }) => {
       seen.push(...body.ids);
       assert.equal(body.dryRun, false);
-      return { posted: body.ids.length, skipped: 0, failed: 0 };
+      return {
+        posted: body.ids.length,
+        skipped: 0,
+        failed: 0,
+        results: body.ids.map((id) => ({ redditId: id, action: "posted", title: id })),
+      };
     },
   });
+
   try {
     watch.start();
-    for (let i = 0; i < 50 && !seen.length; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    for (let i = 0; i < 40 && tickCount < 1; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.deepEqual(seen, []);
+
+    feedItems = [initialOld, pinned, zeroDateNew, delayedNew];
+    for (let i = 0; i < 60 && seen.length < 2; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(seen, ["t3_zerodate", "t3_delayed"]);
+
+    const ticksAfterPost = tickCount;
+    for (let i = 0; i < 40 && tickCount < ticksAfterPost + 2; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(seen, ["t3_zerodate", "t3_delayed"]);
   } finally {
     watch.stop();
   }
-  assert.deepEqual(seen, ["t3_fresh"]);
+
+  assert.deepEqual(selectUnseenPosts(db, feedUrl, [initialOld, zeroDateNew, delayedNew, pinned]), []);
   const listed = listCurrent(db, { origin: "https://lemmy.example", community: "garten" });
-  assert.equal(listed.posts.length, 3);
-  assert.equal(listed.posts.some((post) => post.redditId === "t3_fresh"), true);
-  rememberPosts(db, [sample("t3_keep", { title: "Neuer Titel" })]);
+  assert.equal(listed.posts.some((post) => post.redditId === "t3_zerodate"), true);
+  rememberPosts(db, [sample("t3_zerodate", { title: "Neuer Titel" })]);
   const again = listCurrent(db, { origin: "https://lemmy.example", community: "garten" });
-  assert.equal(again.posts.find((post) => post.redditId === "t3_keep").title, "Neuer Titel");
+  assert.equal(again.posts.find((post) => post.redditId === "t3_zerodate").title, "Neuer Titel");
   assert.equal(again.batch, listed.batch);
   db.close();
+});
+
+test("Upgrade eines bestehenden Mitlaufs übernimmt Transfers und postet übersehene 1970-Einträge sofort", async () => {
+  const db = openStore(":memory:");
+  const feedUrl = "https://example.com/alerts/feed";
+  writeMeta(db, `watch:${feedUrl}`, String(Date.parse("2026-12-12T10:00:00Z")));
+  markTransferred(db, {
+    redditId: "t3_done1",
+    origin: "https://lemmy.example",
+    community: "garten",
+    lemmyPostId: 11,
+    lemmyUrl: "https://lemmy.example/post/11",
+  });
+
+  const already = sample("t3_done1", { createdUtc: 1700000000 });
+  const missedAlert = sample("t3_missed1", { createdUtc: 1700000100, seenUtc: 0 });
+  const posted = [];
+  let done = false;
+
+  const watch = createWatch({
+    db,
+    getConfig: () => config({ feed: feedUrl, dryRun: false }),
+    intervalMs: 60_000,
+    fetchRss: async () => ({ posts: [already, missedAlert] }),
+    transfer: async ({ body }) => {
+      posted.push(...body.ids);
+      done = true;
+      return {
+        posted: body.ids.length,
+        skipped: 0,
+        failed: 0,
+        results: body.ids.map((id) => ({ redditId: id, action: "posted", title: id })),
+      };
+    },
+  });
+
+  try {
+    watch.start();
+    for (let i = 0; i < 50 && !done; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  } finally {
+    watch.stop();
+  }
+
+  assert.deepEqual(posted, ["t3_missed1"]);
+  assert.deepEqual(selectUnseenPosts(db, feedUrl, [already, missedAlert]), []);
+  db.close();
+});
+
+test("Prüfsummen verhindern Duplikate trotz neuer Feed-GUID oder Tracking-Parametern", () => {
+  const db = openStore(":memory:");
+  const feedUrl = "https://blog.example/feed.xml";
+  const first = {
+    redditId: entryId("guid-1", "https://blog.example/artikel?utm_source=rss"),
+    title: "Neues aus dem Garten",
+    permalink: "https://blog.example/artikel?utm_source=rss",
+    url: "https://blog.example/artikel?utm_source=rss",
+    stickied: false,
+  };
+  const second = {
+    redditId: entryId("guid-2", "https://blog.example/artikel?utm_medium=alert&utm_campaign=x"),
+    title: "Neues aus dem Garten",
+    permalink: "https://blog.example/artikel?utm_medium=alert&utm_campaign=x",
+    url: "https://blog.example/artikel?utm_medium=alert&utm_campaign=x",
+    stickied: false,
+  };
+  assert.notEqual(first.redditId, second.redditId);
+  assert.equal(watchChecksum(first), watchChecksum(second));
+  assert.equal(selectUnseenPosts(db, feedUrl, [first, second]).length, 1);
+
+  const encodedAlert = "https://www.google.com/url?url=https%3A%2F%2Fwww.reddit.com%2Fr%2Fgarten%2Fcomments%2Fenc99%2Ftitel%2F";
+  assert.equal(entryId("tag:google.com,2013:googlealerts/feed:12345", encodedAlert), "t3_enc99");
+  db.close();
+});
+
+test("Atom-Parser ignoriert 1970-01-01-Nullzeitstempel bei vorhandenem updated-Datum", () => {
+  const posts = postsFromAtom(`<feed><entry>
+    <id>tag:google.com,2013:googlealerts/feed:999</id>
+    <title>Alert</title>
+    <published>1970-01-01T00:00:00Z</published>
+    <updated>2026-12-13T12:00:00Z</updated>
+    <link href="https://www.google.com/url?url=https%3A%2F%2Fwww.reddit.com%2Fr%2Fgarten%2Fcomments%2Fzero1%2Falert%2F" />
+    <content type="html">Text</content>
+  </entry></feed>`, "garten");
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].redditId, "t3_zero1");
+  assert.equal(posts[0].createdUtc, Math.trunc(Date.parse("2026-12-13T12:00:00Z") / 1000));
 });
 
 test("eine Feed-Adresse und ein fremder RSS-Eintrag brauchen kein Reddit", () => {
@@ -602,7 +707,6 @@ test("ein Alert wird durch den Reddit-Beitrag ersetzt", () => {
   assert.match(body, /Quelle: r\/garten · bob/);
   assert.match(body, /tipps_fuer_die_neue_saison/);
   assert.doesNotMatch(body, /Google Alert|\[link\]/);
-  assert.equal(selectRecentPosts([post], 1795893000).length, 1);
 });
 
 test("ein leerer Atom-Feed bleibt ein leerer Feed", () => {

@@ -1,26 +1,56 @@
-import { isEntryId, resolveFeed } from "./util.js";
-import { readMeta, rememberPosts, writeMeta } from "./store.js";
+import { canonicalCommunity, isEntryId, normalizeServer, resolveFeed, watchChecksum } from "./util.js";
+import {
+  isWatchSeen,
+  markWatchSeen,
+  readMeta,
+  rememberPosts,
+  seedWatchSeenFromTransfers,
+  writeMeta,
+} from "./store.js";
 
 export const WATCH_MS = 5 * 60 * 1000;
 
-export function cutoffSeconds(nowMs, previousMs) {
-  const windowStart = nowMs - WATCH_MS;
-  const floor = previousMs ? Math.max(Number(previousMs) || 0, windowStart) : windowStart;
-  return Math.floor(floor / 1000);
+function validFeedEntries(posts) {
+  const out = [];
+  const seenIds = new Set();
+  const seenChecksums = new Set();
+  for (const post of posts || []) {
+    if (!post || post.stickied) continue;
+    if (!isEntryId(post.redditId)) continue;
+    const checksum = watchChecksum(post);
+    if (seenIds.has(post.redditId) || seenChecksums.has(checksum)) continue;
+    seenIds.add(post.redditId);
+    seenChecksums.add(checksum);
+    out.push({ post, checksum });
+  }
+  return out;
 }
 
-export function selectRecentPosts(posts, cutoff) {
-  return (posts || []).filter((post) => {
-    if (!post || post.stickied) return false;
-    if (!isEntryId(post.redditId)) return false;
-    const seen = Math.trunc(Number(post.seenUtc) || 0);
-    const stamp = seen > 0 ? seen : Math.trunc(Number(post.createdUtc) || 0);
-    return stamp >= cutoff;
-  });
+export function selectUnseenPosts(db, feed, posts) {
+  const out = [];
+  for (const { post, checksum } of validFeedEntries(posts)) {
+    if (isWatchSeen(db, feed, post.redditId, checksum)) continue;
+    out.push(post);
+  }
+  return out;
 }
 
 function cursorKey(feed) {
   return `watch:${feed}`;
+}
+
+function initKey(feed) {
+  return `watch_init:${feed}`;
+}
+
+function targetOf(config) {
+  try {
+    if (!config.lemmyServer || !config.lemmyCommunity) return { origin: "", community: "" };
+    const origin = normalizeServer(config.lemmyServer);
+    return { origin, community: canonicalCommunity(config.lemmyCommunity, origin) };
+  } catch {
+    return { origin: "", community: "" };
+  }
 }
 
 function readyConfig(config) {
@@ -35,6 +65,19 @@ function readyConfig(config) {
     throw new Error("Mitlauf braucht Feed, Lemmy-Server, Community, Benutzername und Passwort. Er veröffentlicht wirklich.");
   }
   return feed;
+}
+
+function handledPosts(unseen, summary, cancelled) {
+  if (Array.isArray(summary?.results)) {
+    const doneIds = new Set(
+      summary.results
+        .filter((item) => item?.action === "posted" || item?.action === "skipped")
+        .map((item) => item.redditId),
+    );
+    return unseen.filter((post) => doneIds.has(post.redditId));
+  }
+  if (!cancelled && !summary?.failed) return unseen;
+  return [];
 }
 
 export function createWatch({
@@ -72,23 +115,45 @@ export function createWatch({
     const config = getConfig();
     const feed = readyConfig(config);
     const started = now();
-    const previous = Number(readMeta(db, cursorKey(feed))) || 0;
-    const cutoff = cutoffSeconds(started, previous || null);
-    log("info", `Prüfe den Feed ${feed}. Nur Einträge seit ${new Date(cutoff * 1000).toISOString()} UTC.`);
+    const startedIso = new Date(started).toISOString();
+    const initialized = Boolean(readMeta(db, initKey(feed)));
+    const hadLegacyCursor = Boolean(readMeta(db, cursorKey(feed)));
+
+    log("info", `Prüfe den Feed ${feed} auf neue Einträge.`);
     const { posts } = await fetchRss({ config, feed, shouldCancel: () => !running });
     if (!running) return;
-    const recent = selectRecentPosts(posts, cutoff);
-    const mark = () => {
+
+    const markRun = () => {
       writeMeta(db, cursorKey(feed), String(started));
       lastRunAt = started;
     };
-    if (!recent.length) {
-      mark();
-      lastNote = "Keine neuen RSS-Beiträge in diesem Fenster.";
+
+    if (!initialized) {
+      const target = targetOf(config);
+      seedWatchSeenFromTransfers(db, feed, target);
+      writeMeta(db, initKey(feed), String(started));
+      if (!hadLegacyCursor) {
+        const baseline = validFeedEntries(posts).map((entry) => entry.post);
+        markWatchSeen(db, feed, baseline, startedIso);
+        markRun();
+        lastNote = baseline.length
+          ? `Erstlauf: ${baseline.length} vorhandene Einträge als Ausgangsstand gemerkt.`
+          : "Erstlauf abgeschlossen. Ab der nächsten Prüfung werden neue Einträge veröffentlicht.";
+        log("info", `${lastNote} Neue Einträge werden ab der nächsten Prüfung unabhängig vom Datum veröffentlicht.`);
+        return;
+      }
+      log("info", "Mitlauf auf Kennungs- und Prüfsummen-Erkennung umgestellt.");
+    }
+
+    const unseen = selectUnseenPosts(db, feed, posts);
+    if (!unseen.length) {
+      markRun();
+      lastNote = "Keine neuen Feed-Einträge.";
       log("info", lastNote);
       return;
     }
-    rememberPosts(db, recent);
+
+    rememberPosts(db, unseen);
     const job = { cancel: false, events: [], summary: null };
     activeJob = job;
     try {
@@ -98,17 +163,19 @@ export function createWatch({
         job,
         body: {
           scope: "selected",
-          ids: recent.map((post) => post.redditId),
+          ids: unseen.map((post) => post.redditId),
           dryRun: false,
         },
       });
       for (const event of job.events) log(event.kind, event.message);
+      const completed = handledPosts(unseen, summary, job.cancel);
+      if (completed.length) markWatchSeen(db, feed, completed, startedIso);
       if (job.cancel) {
         lastNote = "Prüfung abgebrochen.";
         log("warn", lastNote);
         return;
       }
-      mark();
+      markRun();
       lastNote = `${summary.posted} veröffentlicht, ${summary.skipped} übersprungen, ${summary.failed} fehlgeschlagen.`;
       log("ok", lastNote);
     } finally {
@@ -146,7 +213,7 @@ export function createWatch({
       if (running) return status();
       running = true;
       lastNote = "Mitlauf gestartet.";
-      log("info", "Mitlauf gestartet. Alle 5 Minuten werden nur neue RSS-Beiträge dieses Fensters veröffentlicht.");
+      log("info", "Mitlauf gestartet. Alle 5 Minuten werden neue Feed-Einträge anhand ihrer Kennung und Prüfsumme erkannt und veröffentlicht.");
       loop().catch((error) => {
         running = false;
         nextAt = 0;

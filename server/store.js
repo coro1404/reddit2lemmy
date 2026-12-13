@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { clip, isEntryId } from "./util.js";
+import { clip, isEntryId, watchChecksum } from "./util.js";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS posts (
@@ -47,7 +47,16 @@ CREATE TABLE IF NOT EXISTS meta (
   value TEXT NOT NULL
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS watch_seen (
+  feed TEXT NOT NULL,
+  entry_id TEXT NOT NULL,
+  checksum TEXT NOT NULL,
+  first_seen_at TEXT NOT NULL,
+  PRIMARY KEY (feed, entry_id)
+) STRICT;
+
 CREATE INDEX IF NOT EXISTS idx_posts_batch ON posts (scan_batch, scan_index);
+CREATE INDEX IF NOT EXISTS idx_watch_seen_checksum ON watch_seen (feed, checksum);
 `;
 
 function transaction(db, fn) {
@@ -394,4 +403,61 @@ export function listHistory(db) {
     author: row.author || "",
     subreddit: row.subreddit || "",
   }));
+}
+
+export function isWatchSeen(db, feed, entryId, checksum) {
+  return Boolean(
+    db.prepare(`
+      SELECT 1
+      FROM watch_seen
+      WHERE feed = ? AND (entry_id = ? OR checksum = ?)
+      LIMIT 1
+    `).get(feed, entryId, checksum),
+  );
+}
+
+export function markWatchSeen(db, feed, posts, seenAt = new Date().toISOString()) {
+  const list = (posts || []).filter((post) => isEntryId(post?.redditId || ""));
+  if (!list.length) return 0;
+  const insert = db.prepare(`
+    INSERT INTO watch_seen (feed, entry_id, checksum, first_seen_at)
+    VALUES (:feed, :entry_id, :checksum, :first_seen_at)
+    ON CONFLICT(feed, entry_id) DO NOTHING
+  `);
+  let inserted = 0;
+  transaction(db, () => {
+    for (const post of list) {
+      const result = insert.run({
+        feed,
+        entry_id: post.redditId,
+        checksum: post.checksum || watchChecksum(post),
+        first_seen_at: seenAt,
+      });
+      inserted += Number(result.changes || 0);
+    }
+  });
+  return inserted;
+}
+
+export function seedWatchSeenFromTransfers(db, feed, { origin = "", community = "" } = {}) {
+  const rows = origin && community
+    ? db.prepare(`
+        SELECT t.reddit_id, p.title, p.permalink, p.url
+        FROM transfers t
+        LEFT JOIN posts p ON p.reddit_id = t.reddit_id
+        WHERE t.status = 'transferred' AND t.lemmy_origin = ? AND t.community = ?
+      `).all(origin, community)
+    : db.prepare(`
+        SELECT DISTINCT t.reddit_id, p.title, p.permalink, p.url
+        FROM transfers t
+        LEFT JOIN posts p ON p.reddit_id = t.reddit_id
+        WHERE t.status = 'transferred'
+      `).all();
+  const entries = rows.map((row) => ({
+    redditId: row.reddit_id,
+    title: row.title || "",
+    permalink: row.permalink || "",
+    url: row.url || "",
+  }));
+  return markWatchSeen(db, feed, entries);
 }
