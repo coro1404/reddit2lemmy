@@ -81,6 +81,10 @@
               <span>Bilder aus dem Feed auf die Lemmy-Instanz kopieren.</span>
             </label>
             <label class="checkline">
+              <input id="require-full-reddit" type="checkbox" checked>
+              <span>Nur vollständige Reddit-Beiträge übernehmen (unvollständige Feed-Auszüge zurückstellen).</span>
+            </label>
+            <label class="checkline">
               <input id="include-comments" type="checkbox">
               <span>Kommentare mitnehmen, nur bei Reddit-Einträgen und einer echten Veröffentlichung.</span>
             </label>
@@ -102,9 +106,9 @@
         </section>
 
         <details id="reddit-auth">
-          <summary>Reddit-Kommentare, optional</summary>
+          <summary>Reddit-API (OAuth), optional</summary>
           <div class="field-gap">
-            <p class="hint">Unter reddit.com/prefs/apps eine Anwendung vom Typ „script“ anlegen. Die kurze ID steht unter dem Namen, das Secret daneben. Benutzername und Passwort nur eintragen, wenn die anonyme App-Anmeldung abgelehnt wird.</p>
+            <p class="hint">Für direktes Nachladen vollständiger Reddit-Beiträge (ohne Archiv-Verzögerung) und für Kommentare: unter reddit.com/prefs/apps eine Anwendung vom Typ „script“ anlegen. Die kurze ID steht unter dem Namen, das Secret daneben.</p>
             <label>
               <span class="label">App-ID</span>
               <input id="reddit-client-id" class="field" autocapitalize="off" spellcheck="false" autocomplete="off">
@@ -155,6 +159,7 @@
             <button id="transfer-selected" class="btn btn-dry" type="button">Auswahl prüfen (0)</button>
             <button id="transfer-fresh" class="btn btn-dry" type="button">Alle neuen prüfen (0)</button>
             <button id="transfer-failed" class="btn btn-ghost" type="button" hidden>Fehlgeschlagene wiederholen</button>
+            <button id="repair-stubs" class="btn btn-ghost" type="button" hidden>Unvollständige nachbessern</button>
           </div>
         </div>
         <div id="posts-view">

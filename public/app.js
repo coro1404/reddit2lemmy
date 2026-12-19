@@ -15,6 +15,7 @@ const state = {
   watchLog: [],
   logTab: "job",
   communityId: null,
+  repairable: 0,
 };
 
 let chain = Promise.resolve();
@@ -110,6 +111,7 @@ function collect() {
     lemmyCommunityId: state.communityId || null,
     dryRun: dryOn(),
     rehostImages: $("rehost").checked,
+    requireFullReddit: $("require-full-reddit").checked,
     includeComments: $("include-comments").checked,
     commentLimit: Number($("comment-limit").value),
   };
@@ -169,6 +171,7 @@ function fillForm(settings) {
   $("lemmy-username").value = settings.lemmyUsername || "";
   $("lemmy-community").value = settings.lemmyCommunity || "";
   $("rehost").checked = settings.rehostImages !== false;
+  $("require-full-reddit").checked = settings.requireFullReddit !== false;
   $("include-comments").checked = Boolean(settings.includeComments);
   $("comment-limit").value = settings.commentLimit ?? 20;
   syncSecretFields(settings);
@@ -194,6 +197,9 @@ function refreshMode() {
   const failed = $("transfer-failed");
   failed.hidden = failedPosts().length === 0;
   failed.textContent = `Fehlgeschlagene wiederholen (${failedPosts().length})`;
+  const repair = $("repair-stubs");
+  repair.hidden = !state.repairable;
+  repair.textContent = `${dry ? "Nachbesserung prüfen" : "Unvollständige nachbessern"} (${state.repairable})`;
   refreshButtons();
 }
 
@@ -204,6 +210,7 @@ function refreshButtons() {
   $("transfer-selected").disabled = busy || state.selected.size === 0;
   $("transfer-fresh").disabled = busy || freshPosts().length === 0;
   $("transfer-failed").disabled = busy || failedPosts().length === 0;
+  $("repair-stubs").disabled = busy || !state.repairable;
   $("dry-run").disabled = busy;
   $("cancel-job").hidden = !busy || !state.jobId;
 }
@@ -395,6 +402,7 @@ async function loadPosts() {
   const data = await api("/api/posts");
   state.posts = data.posts || [];
   state.batch = data.batch;
+  state.repairable = Number(data.repairable) || 0;
   const known = new Set(state.posts.map((post) => post.redditId));
   for (const id of state.selected) if (!known.has(id)) state.selected.delete(id);
   renderPosts();
@@ -553,6 +561,39 @@ async function transfer(scope, ids = []) {
   }
 }
 
+async function repairStubs() {
+  if (state.busy || !state.repairable) return;
+  if (!dryOn()) {
+    const noun = state.repairable === 1 ? "1 unvollständiger Beitrag wird" : `${state.repairable} unvollständige Beiträge werden`;
+    const accepted = await confirmLive(`${noun} geprüft und — sobald vollständige Reddit-Daten vorliegen — auf Lemmy aktualisiert.\n\nTrockenlauf ist aus.`);
+    if (!accepted) return;
+  }
+  state.busy = true;
+  refreshButtons();
+  openLog("job");
+  try {
+    await persist();
+    const queued = await api("/api/repair", {
+      method: "POST",
+      body: {
+        dryRun: dryOn(),
+        totp: $("lemmy-totp").value.trim(),
+      },
+    });
+    await poll(queued.jobId);
+    if (!dryOn()) $("lemmy-totp").value = "";
+    await loadPosts();
+    if (!$("history-view").hidden) await loadHistory();
+  } catch (error) {
+    note(error.message, "error");
+  } finally {
+    state.busy = false;
+    state.jobId = null;
+    refreshButtons();
+    renderPosts();
+  }
+}
+
 async function checkLemmy() {
   if (state.busy) return;
   state.busy = true;
@@ -589,7 +630,7 @@ function bind() {
     event.preventDefault();
     scan();
   });
-  for (const id of ["feed", "limit", "reddit-client-id", "reddit-username", "user-agent", "lemmy-server", "lemmy-username", "lemmy-password", "lemmy-community", "rehost", "include-comments", "comment-limit", "reddit-client-secret", "reddit-password"]) {
+  for (const id of ["feed", "limit", "reddit-client-id", "reddit-username", "user-agent", "lemmy-server", "lemmy-username", "lemmy-password", "lemmy-community", "rehost", "require-full-reddit", "include-comments", "comment-limit", "reddit-client-secret", "reddit-password"]) {
     $(id).addEventListener("change", () => {
       if (id === "lemmy-community") state.communityId = null;
       persist().then(loadPosts).catch(() => {});
@@ -637,6 +678,7 @@ function bind() {
   $("transfer-selected").addEventListener("click", () => transfer("selected", [...state.selected]));
   $("transfer-fresh").addEventListener("click", () => transfer("fresh"));
   $("transfer-failed").addEventListener("click", () => transfer("failed"));
+  $("repair-stubs").addEventListener("click", () => repairStubs());
   $("posts").addEventListener("click", (event) => {
     const reveal = event.target.closest("[data-reveal]");
     if (reveal && !reveal.querySelector("img")) {

@@ -6,10 +6,10 @@ import { fileURLToPath } from "node:url";
 import { applySettings, configPath, loadConfig, publicSettings, saveConfig, secretsChanged } from "./config.js";
 import * as lemmyApi from "./lemmy.js";
 import { clearRedditToken, RedditError } from "./reddit.js";
-import { listCurrent, listHistory, openStore, saveScan } from "./store.js";
+import { listCurrent, listHistory, listRepairableTransfers, openStore, saveScan } from "./store.js";
 import { canonicalCommunity, normalizeServer, resolveFeed } from "./util.js";
 import { fetchFeedPosts } from "./feed.js";
-import { createRateState, runTransfer } from "./transfer.js";
+import { createRateState, runRepair, runTransfer } from "./transfer.js";
 import { createWatch } from "./watch.js";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -69,6 +69,7 @@ export function createApp({
   env = process.env,
   fetchFeed = fetchFeedPosts,
   transferFn = runTransfer,
+  repairFn = runRepair,
   lemmy = lemmyApi,
 } = {}) {
   const hostAllowlist = Array.isArray(allowedHosts) ? allowedHosts.map((h) => h.toLowerCase()) : parseAllowedHosts(allowedHosts);
@@ -94,6 +95,12 @@ export function createApp({
     return run;
   }
 
+  function serializedRepair(args) {
+    const run = transferGate.then(() => repairFn({ ...args, rateState }));
+    transferGate = run.then(() => {}, () => {});
+    return run;
+  }
+
   const watch = createWatch({
     db,
     getConfig: currentConfig,
@@ -101,9 +108,11 @@ export function createApp({
       feedUrl: feed,
       userAgent: config.userAgent,
       limit: Math.min(25, config.limit || 25),
+      config,
       shouldCancel,
     }),
     transfer: serializedTransfer,
+    repair: serializedRepair,
   });
 
   function activeJob() {
@@ -286,6 +295,7 @@ export function createApp({
         batch,
         posts: visible,
         counts: countPosts(visible),
+        repairable: listRepairableTransfers(db, target).length,
       });
       return;
     }
@@ -319,6 +329,7 @@ export function createApp({
           feedUrl: feed,
           userAgent: config.userAgent,
           limit: config.limit,
+          config,
           shouldCancel: () => current.cancel,
         });
         if (current.cancel) {
@@ -398,6 +409,13 @@ export function createApp({
       const body = await readBody(req);
       const config = currentConfig();
       const job = startJob("transfer", (current) => serializedTransfer({ db, config, job: current, body }));
+      send(res, 202, { jobId: job.id });
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/api/repair") {
+      const body = await readBody(req);
+      const config = currentConfig();
+      const job = startJob("repair", (current) => serializedRepair({ db, config, job: current, body }));
       send(res, 202, { jobId: job.id });
       return;
     }

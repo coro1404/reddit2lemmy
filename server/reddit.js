@@ -175,6 +175,14 @@ function attr(block, tagName, attribute) {
   return match ? decodeXml(match[1] ?? match[2] ?? "") : "";
 }
 
+function cleanFeedTitle(rawTitle, source) {
+  let title = cleanTitle(rawTitle);
+  if (/^Google Alert\b/i.test(String(source || ""))) {
+    title = title.replace(/\s*(?::\s*r\/[A-Za-z0-9_]+\s*)?-\s*Reddit$/i, "").trim();
+  }
+  return title || "(ohne Titel)";
+}
+
 export function postsFromAtom(xml, fallbackSubreddit) {
   const banned = /<title>[^<]*banned[^<]*<\/title>/i.test(xml) && !xml.includes("<entry>");
   if (banned) {
@@ -184,7 +192,8 @@ export function postsFromAtom(xml, fallbackSubreddit) {
   for (const block of xml.split(/<entry\b[^>]*>/i).slice(1)) {
     const rawId = tag(block, "id");
     const link = attr(block, "link", "href");
-    const redditId = entryId(rawId, link);
+    const directReddit = redditPostUrl(link);
+    const redditId = entryId(rawId, directReddit || link);
     if (!redditId) continue;
     const content = tag(block, "content");
     const parsed = parseRssContent(content);
@@ -208,14 +217,16 @@ export function postsFromAtom(xml, fallbackSubreddit) {
     const stamp = validPublished ? publishedAt : (validUpdated ? updatedAt : 0);
     const author = tag(block, "name").replace(/^\/u\//, "");
     const category = attr(block, "category", "term");
+    const sourceName = fallbackSubreddit || category;
+    const permalink = directReddit || redditPermalink(link.replace(/^https?:\/\/(www\.|old\.)?reddit\.com/i, ""), redditId);
     posts.push({
       redditId,
-      subreddit: fallbackSubreddit || category,
-      source: fallbackSubreddit || category,
-      title: cleanTitle(tag(block, "title")) || "(ohne Titel)",
+      subreddit: sourceName,
+      source: sourceName,
+      title: cleanFeedTitle(tag(block, "title"), sourceName),
       author: cleanTitle(author) || "[unbekannt]",
-      permalink: redditPermalink(link.replace(/^https?:\/\/(www\.|old\.)?reddit\.com/i, ""), redditId),
-      createdUtc: Number.isFinite(stamp) ? Math.trunc(stamp / 1000) : 0,
+      permalink,
+      createdUtc: Number.isFinite(stamp) && stamp > 0 ? Math.trunc(stamp / 1000) : 0,
       score: 0,
       numComments: 0,
       nsfw: /nsfw|over_?18/i.test(block),
@@ -224,7 +235,7 @@ export function postsFromAtom(xml, fallbackSubreddit) {
       isSelf: hasText || !article,
       isGallery: false,
       isVideo: false,
-      url: (hasText || !article) ? link : article,
+      url: (hasText || !article) ? (directReddit || link) : article,
       selftext: clip(selftext, 20000),
       thumbnail: thumb,
       flair: "",
@@ -237,7 +248,7 @@ export function postsFromAtom(xml, fallbackSubreddit) {
 
 let tokenCache = null;
 
-async function appToken({ clientId, clientSecret, redditUsername, redditPassword, userAgent }) {
+async function appToken({ clientId, clientSecret, redditUsername, redditPassword, userAgent, fetchImpl = fetch }) {
   const cacheKey = `${clientId}\n${redditUsername}`;
   if (tokenCache?.key === cacheKey && tokenCache.exp > Date.now() + 15000) return tokenCache.token;
   const body = new URLSearchParams();
@@ -250,7 +261,7 @@ async function appToken({ clientId, clientSecret, redditUsername, redditPassword
   }
   let response;
   try {
-    response = await fetch("https://www.reddit.com/api/v1/access_token", {
+    response = await fetchImpl("https://www.reddit.com/api/v1/access_token", {
       method: "POST",
       headers: {
         Authorization: `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString("base64")}`,
@@ -337,14 +348,25 @@ export function withRedditPost(feedPost, redditPost) {
   };
 }
 
-export async function completeRedditPosts(posts, { userAgent, shouldCancel = () => false } = {}) {
-  const agent = safeHeader(userAgent, "macos:reddit2lemmy:1.0.0 (local migration tool)");
+export async function completeRedditPosts(
+  posts,
+  { config = {}, userAgent, shouldCancel = () => false, fetchImpl = fetch } = {},
+) {
+  const agent = safeHeader(userAgent || config.userAgent, "macos:reddit2lemmy:1.0.0 (local migration tool)");
   const wanted = (posts || []).filter(needsRedditPost);
   const found = new Map();
+  if (wanted.length && config.redditClientId && config.redditClientSecret && !shouldCancel()) {
+    const oauthPosts = await readOauthIds(
+      wanted.map((post) => post.redditId),
+      { config, userAgent: agent, shouldCancel, fetchImpl },
+    );
+    for (const post of oauthPosts) found.set(post.redditId, post);
+  }
   let redditOpen = true;
   for (const post of wanted) {
+    if (found.has(post.redditId)) continue;
     if (!redditOpen || shouldCancel()) break;
-    const loaded = await readSubmissionRss(post, agent);
+    const loaded = await readSubmissionRss(post, agent, fetchImpl);
     if (loaded === "closed") {
       redditOpen = false;
       break;
@@ -353,7 +375,7 @@ export async function completeRedditPosts(posts, { userAgent, shouldCancel = () 
   }
   const missing = wanted.filter((post) => !found.has(post.redditId)).map((post) => post.redditId.replace(/^t3_/, ""));
   for (let index = 0; index < missing.length && !shouldCancel(); index += 20) {
-    const batch = await readArchiveIds(missing.slice(index, index + 20), agent);
+    const batch = await readArchiveIds(missing.slice(index, index + 20), agent, fetchImpl);
     for (const post of batch) found.set(post.redditId, post);
   }
   let missed = 0;
@@ -369,13 +391,63 @@ export async function completeRedditPosts(posts, { userAgent, shouldCancel = () 
   return { posts: next, missed };
 }
 
-async function readSubmissionRss(post, userAgent) {
-  const direct = redditPostUrl(`${post.permalink || ""} ${post.url || ""}`);
+async function readOauthIds(fullnames, { config, userAgent, shouldCancel, fetchImpl = fetch }) {
+  if (!fullnames.length) return [];
+  let token;
+  try {
+    token = await appToken({
+      clientId: config.redditClientId,
+      clientSecret: config.redditClientSecret,
+      redditUsername: config.redditUsername || "",
+      redditPassword: config.redditPassword || "",
+      userAgent,
+      fetchImpl,
+    });
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (let index = 0; index < fullnames.length && !shouldCancel(); index += 100) {
+    const url = new URL("https://oauth.reddit.com/api/info");
+    url.searchParams.set("id", fullnames.slice(index, index + 100).join(","));
+    url.searchParams.set("raw_json", "1");
+    let response;
+    try {
+      response = await fetchImpl(url, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "User-Agent": userAgent,
+          Accept: "application/json",
+        },
+        signal: AbortSignal.timeout(20000),
+      });
+    } catch {
+      break;
+    }
+    if (!response.ok) break;
+    const json = await response.json().catch(() => null);
+    const children = json?.data?.children || [];
+    for (const child of children) {
+      const mapped = mapListingChild(child);
+      if (mapped) out.push(mapped);
+    }
+  }
+  return out;
+}
+
+function preferredSubmissionUrl(post) {
+  const candidates = [redditPostUrl(post.url), redditPostUrl(post.permalink)].filter(Boolean);
+  const full = candidates.find((url) => /\/r\/[A-Za-z0-9_]+\/comments\//.test(url));
+  return full || candidates[0] || "";
+}
+
+async function readSubmissionRss(post, userAgent, fetchImpl = fetch) {
+  const direct = preferredSubmissionUrl(post);
   const id = String(post.redditId || "").replace(/^t3_/, "");
   const url = direct ? `${direct.replace(/\/+$/, "")}.rss` : `https://www.reddit.com/comments/${id}.rss`;
   let response;
   try {
-    response = await fetch(url, {
+    response = await fetchImpl(url, {
       headers: { "User-Agent": userAgent, Accept: "application/atom+xml, application/xml, text/xml" },
       signal: AbortSignal.timeout(20000),
     });
@@ -391,13 +463,13 @@ async function readSubmissionRss(post, userAgent) {
   return loaded ? { ...loaded, source: loaded.subreddit ? `r/${loaded.subreddit}` : "" } : null;
 }
 
-async function readArchiveIds(ids, userAgent) {
+async function readArchiveIds(ids, userAgent, fetchImpl = fetch) {
   if (!ids.length) return [];
   const url = new URL("https://arctic-shift.photon-reddit.com/api/posts/ids");
   url.searchParams.set("ids", ids.join(","));
   let response;
   try {
-    response = await fetch(url, {
+    response = await fetchImpl(url, {
       headers: { "User-Agent": userAgent, Accept: "application/json" },
       signal: AbortSignal.timeout(20000),
     });

@@ -23,6 +23,7 @@ export function defaults() {
     rehostImages: true,
     includeComments: false,
     commentLimit: 20,
+    requireFullReddit: true,
   };
 }
 
@@ -65,6 +66,7 @@ export function envDefaults(env = process.env) {
   bool("DRY_RUN", "dryRun");
   bool("REHOST_IMAGES", "rehostImages");
   bool("INCLUDE_COMMENTS", "includeComments");
+  bool("REQUIRE_FULL_REDDIT", "requireFullReddit");
   if (typeof env.COMMENT_LIMIT === "string" && env.COMMENT_LIMIT.trim() !== "") {
     out.commentLimit = clampCommentLimit(env.COMMENT_LIMIT);
   }
@@ -112,6 +114,7 @@ export function publicSettings(config) {
     rehostImages: config.rehostImages !== false,
     includeComments: Boolean(config.includeComments),
     commentLimit: clampCommentLimit(config.commentLimit),
+    requireFullReddit: config.requireFullReddit !== false,
   };
 }
 
@@ -159,6 +162,7 @@ export function applySettings(current, body = {}) {
   if (typeof body.dryRun === "boolean") config.dryRun = body.dryRun;
   if (typeof body.rehostImages === "boolean") config.rehostImages = body.rehostImages;
   if (typeof body.includeComments === "boolean") config.includeComments = body.includeComments;
+  if (typeof body.requireFullReddit === "boolean") config.requireFullReddit = body.requireFullReddit;
   if (body.commentLimit !== undefined) config.commentLimit = clampCommentLimit(body.commentLimit);
   if (typeof body.redditClientSecret === "string" && body.redditClientSecret) {
     config.redditClientSecret = body.redditClientSecret;

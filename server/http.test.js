@@ -261,3 +261,41 @@ test("ALLOWED_HOSTS und .env-Defaults funktionieren für Remote-Deployments", as
     await cleanup();
   }
 });
+
+test("POST /api/repair startet einen Nachbesserungs-Auftrag und /api/posts meldet repairable", async () => {
+  let repairCalled = false;
+  const { app, cleanup } = createTestApp({
+    repairFn: async ({ job }) => {
+      repairCalled = true;
+      job.summary = { repaired: 1, wouldRepair: 0, pending: 0, failed: 0, results: [] };
+      return job.summary;
+    },
+  });
+  try {
+    const postsBefore = await dispatch(app, { path: "/api/posts" });
+    assert.equal(postsBefore.status, 200);
+    assert.equal(postsBefore.json.repairable, 0);
+
+    const queued = await dispatch(app, {
+      method: "POST",
+      path: "/api/repair",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dryRun: true }),
+    });
+    assert.equal(queued.status, 202);
+    assert.ok(queued.json.jobId);
+
+    for (let i = 0; i < 40; i += 1) {
+      const state = await dispatch(app, { path: `/api/jobs/${queued.json.jobId}` });
+      if (state.json.done) {
+        assert.equal(state.json.type, "repair");
+        assert.equal(state.json.summary.repaired, 1);
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(repairCalled, true);
+  } finally {
+    await cleanup();
+  }
+});

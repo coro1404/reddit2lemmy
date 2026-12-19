@@ -55,8 +55,20 @@ CREATE TABLE IF NOT EXISTS watch_seen (
   PRIMARY KEY (feed, entry_id)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS watch_pending (
+  feed TEXT NOT NULL,
+  entry_id TEXT NOT NULL,
+  checksum TEXT NOT NULL,
+  post_json TEXT NOT NULL,
+  first_seen_at TEXT NOT NULL,
+  last_attempt_at TEXT NOT NULL,
+  attempts INTEGER NOT NULL,
+  PRIMARY KEY (feed, entry_id)
+) STRICT;
+
 CREATE INDEX IF NOT EXISTS idx_posts_batch ON posts (scan_batch, scan_index);
 CREATE INDEX IF NOT EXISTS idx_watch_seen_checksum ON watch_seen (feed, checksum);
+CREATE INDEX IF NOT EXISTS idx_watch_pending_attempt ON watch_pending (feed, last_attempt_at);
 `;
 
 function transaction(db, fn) {
@@ -460,4 +472,132 @@ export function seedWatchSeenFromTransfers(db, feed, { origin = "", community = 
     url: row.url || "",
   }));
   return markWatchSeen(db, feed, entries);
+}
+
+export function saveWatchPending(db, feed, posts, nowIso = new Date().toISOString()) {
+  const list = (posts || []).filter((post) => isEntryId(post?.redditId || ""));
+  if (!list.length) return 0;
+  const upsert = db.prepare(`
+    INSERT INTO watch_pending (feed, entry_id, checksum, post_json, first_seen_at, last_attempt_at, attempts)
+    VALUES (:feed, :entry_id, :checksum, :post_json, :first_seen_at, :last_attempt_at, 1)
+    ON CONFLICT(feed, entry_id) DO UPDATE SET
+      checksum = excluded.checksum,
+      post_json = excluded.post_json,
+      last_attempt_at = excluded.last_attempt_at,
+      attempts = watch_pending.attempts + 1
+  `);
+  transaction(db, () => {
+    for (const post of list) {
+      upsert.run({
+        feed,
+        entry_id: post.redditId,
+        checksum: post.checksum || watchChecksum(post),
+        post_json: JSON.stringify(post),
+        first_seen_at: nowIso,
+        last_attempt_at: nowIso,
+      });
+    }
+  });
+  return list.length;
+}
+
+export function listWatchPending(db, feed) {
+  const rows = db.prepare(`
+    SELECT entry_id, checksum, post_json, first_seen_at, last_attempt_at, attempts
+    FROM watch_pending
+    WHERE feed = ?
+    ORDER BY first_seen_at ASC
+  `).all(feed);
+  const out = [];
+  for (const row of rows) {
+    try {
+      const post = JSON.parse(row.post_json);
+      if (post && isEntryId(post.redditId || "")) {
+        out.push({
+          entryId: row.entry_id,
+          checksum: row.checksum,
+          post,
+          firstSeenAt: row.first_seen_at,
+          lastAttemptAt: row.last_attempt_at,
+          attempts: row.attempts,
+        });
+      }
+    } catch {
+      /* Ungültiger JSON-Eintrag wird ignoriert. */
+    }
+  }
+  return out;
+}
+
+export function removeWatchPending(db, feed, entryIds) {
+  const ids = (entryIds || []).filter((id) => isEntryId(id || ""));
+  if (!ids.length) return 0;
+  const del = db.prepare(`DELETE FROM watch_pending WHERE feed = ? AND entry_id = ?`);
+  let removed = 0;
+  transaction(db, () => {
+    for (const id of ids) {
+      removed += Number(del.run(feed, id).changes || 0);
+    }
+  });
+  return removed;
+}
+
+export function listRepairableTransfers(db, { origin = "", community = "" } = {}) {
+  if (!origin || !community) return [];
+  const rows = db.prepare(`
+    SELECT t.reddit_id AS t_reddit_id, t.lemmy_post_id, t.lemmy_url, t.created_at AS transferred_at,
+           p.reddit_id AS p_reddit_id, p.*
+    FROM transfers t
+    LEFT JOIN posts p ON p.reddit_id = t.reddit_id
+    WHERE t.status = 'transferred'
+      AND t.lemmy_origin = ?
+      AND t.community = ?
+      AND t.lemmy_post_id IS NOT NULL
+      AND t.reddit_id LIKE 't3_%'
+    ORDER BY t.created_at DESC
+    LIMIT 100
+  `).all(origin, community);
+  const out = [];
+  for (const row of rows) {
+    const complete = Boolean(row.p_reddit_id)
+      && /\/r\/[A-Za-z0-9_]+\/comments\/[a-z0-9]+\//.test(row.permalink || "")
+      && row.author
+      && row.author !== "[unbekannt]"
+      && Number(row.created_utc) > 0;
+    if (complete) continue;
+    const base = row.p_reddit_id
+      ? rowToPost({ ...row, reddit_id: row.t_reddit_id, transfer_status: "transferred", transfer_error: "" })
+      : {
+          redditId: row.t_reddit_id,
+          subreddit: "",
+          title: row.t_reddit_id,
+          author: "[unbekannt]",
+          permalink: `https://www.reddit.com/comments/${row.t_reddit_id.slice(3)}/`,
+          createdUtc: 0,
+          score: 0,
+          numComments: 0,
+          nsfw: false,
+          spoiler: false,
+          stickied: false,
+          isSelf: true,
+          isGallery: false,
+          isVideo: false,
+          url: "",
+          selftext: "",
+          selftextPreview: "",
+          thumbnail: "",
+          flair: "",
+          domain: "",
+          gallery: [],
+          status: "transferred",
+          lemmyUrl: row.lemmy_url || "",
+          error: "",
+        };
+    out.push({
+      ...base,
+      lemmyPostId: row.lemmy_post_id,
+      lemmyUrl: row.lemmy_url || "",
+    });
+  }
+  return out;
 }

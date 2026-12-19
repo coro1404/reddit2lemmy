@@ -1,14 +1,21 @@
 import { canonicalCommunity, isEntryId, normalizeServer, resolveFeed, watchChecksum } from "./util.js";
+import { completeRedditPosts, needsRedditPost } from "./reddit.js";
 import {
   isWatchSeen,
+  listRepairableTransfers,
+  listWatchPending,
   markWatchSeen,
   readMeta,
   rememberPosts,
+  removeWatchPending,
+  saveWatchPending,
   seedWatchSeenFromTransfers,
   writeMeta,
 } from "./store.js";
 
 export const WATCH_MS = 5 * 60 * 1000;
+export const PENDING_RETRY_MS = 30 * 60 * 1000;
+export const MAX_PENDING_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 
 function validFeedEntries(posts) {
   const out = [];
@@ -76,8 +83,18 @@ function handledPosts(unseen, summary, cancelled) {
     );
     return unseen.filter((post) => doneIds.has(post.redditId));
   }
-  if (!cancelled && !summary?.failed) return unseen;
+  if (!cancelled && !summary?.failed && !summary?.deferred) return unseen;
   return [];
+}
+
+function deferredFromSummary(candidates, summary) {
+  if (!Array.isArray(summary?.results)) return [];
+  const deferredIds = new Set(
+    summary.results
+      .filter((item) => item?.action === "deferred")
+      .map((item) => item.redditId),
+  );
+  return candidates.filter((post) => deferredIds.has(post.redditId));
 }
 
 export function createWatch({
@@ -85,12 +102,18 @@ export function createWatch({
   getConfig,
   fetchRss,
   transfer,
+  repair = null,
+  hydratePosts = completeRedditPosts,
   intervalMs = WATCH_MS,
+  pendingRetryMs = PENDING_RETRY_MS,
+  maxPendingAgeMs = MAX_PENDING_AGE_MS,
+  repairIntervalMs = PENDING_RETRY_MS,
   now = () => Date.now(),
 }) {
   let running = false;
   let nextAt = 0;
   let lastRunAt = 0;
+  let lastRepairAt = 0;
   let lastNote = "Gestoppt.";
   let activeJob = null;
   let wake = null;
@@ -101,14 +124,51 @@ export function createWatch({
     if (events.length > 40) events.shift();
   }
 
+  function currentPendingCount() {
+    try {
+      const feed = resolveFeed(getConfig());
+      return feed ? listWatchPending(db, feed).length : 0;
+    } catch {
+      return 0;
+    }
+  }
+
   function status() {
     return {
       running,
       nextAt: nextAt ? new Date(nextAt).toISOString() : null,
       lastRunAt: lastRunAt ? new Date(lastRunAt).toISOString() : null,
+      pendingCount: currentPendingCount(),
       lastNote,
       events: events.slice(),
     };
+  }
+
+  async function maybeRepairStubs(config, started) {
+    if (typeof repair !== "function" || !running) return;
+    if (lastRepairAt && started - lastRepairAt < repairIntervalMs) return;
+    const target = targetOf(config);
+    const stubs = listRepairableTransfers(db, target);
+    if (!stubs.length) return;
+    lastRepairAt = started;
+    const job = { cancel: false, events: [], summary: null };
+    activeJob = job;
+    try {
+      const summary = await repair({
+        db,
+        config,
+        job,
+        body: { dryRun: false },
+      });
+      for (const event of job.events) log(event.kind, event.message);
+      if (summary?.repaired) {
+        log("ok", `${summary.repaired} unvollständige Lemmy-Beiträge automatisch aktualisiert.`);
+      }
+    } catch (error) {
+      log("warn", `Automatische Nachbesserung fehlgeschlagen: ${error.message}`);
+    } finally {
+      activeJob = null;
+    }
   }
 
   async function tick() {
@@ -116,6 +176,7 @@ export function createWatch({
     const feed = readyConfig(config);
     const started = now();
     const startedIso = new Date(started).toISOString();
+    const requireFullReddit = config.requireFullReddit !== false;
     const initialized = Boolean(readMeta(db, initKey(feed)));
     const hadLegacyCursor = Boolean(readMeta(db, cursorKey(feed)));
 
@@ -145,15 +206,90 @@ export function createWatch({
       log("info", "Mitlauf auf Kennungs- und Prüfsummen-Erkennung umgestellt.");
     }
 
+    const pendingRows = listWatchPending(db, feed);
+    const expiredPosts = [];
+    const alreadySeenIds = [];
+    const pendingById = new Map();
+    const duePending = [];
+    for (const row of pendingRows) {
+      if (isWatchSeen(db, feed, row.entryId, row.checksum)) {
+        alreadySeenIds.push(row.entryId);
+        continue;
+      }
+      const firstMs = Date.parse(row.firstSeenAt) || started;
+      if (started - firstMs > maxPendingAgeMs) {
+        expiredPosts.push(row.post);
+        continue;
+      }
+      pendingById.set(row.entryId, row);
+      const lastAttemptMs = Date.parse(row.lastAttemptAt) || 0;
+      if (started - lastAttemptMs >= pendingRetryMs) {
+        duePending.push(row.post);
+      }
+    }
+    if (alreadySeenIds.length) removeWatchPending(db, feed, alreadySeenIds);
+    if (expiredPosts.length) {
+      removeWatchPending(db, feed, expiredPosts.map((post) => post.redditId));
+      markWatchSeen(db, feed, expiredPosts, startedIso);
+      log("warn", `${expiredPosts.length} zurückgestellte Beiträge waren dauerhaft nicht abrufbar und wurden verworfen.`);
+    }
+
     const unseen = selectUnseenPosts(db, feed, posts);
-    if (!unseen.length) {
+    const unseenById = new Map(unseen.map((post) => [post.redditId, post]));
+
+    const toRetry = duePending.filter((post) => !unseenById.has(post.redditId));
+    let retriedPosts = [];
+    if (toRetry.length && running) {
+      const hydrated = await hydratePosts(toRetry, {
+        config,
+        userAgent: config.userAgent,
+        shouldCancel: () => !running,
+      });
+      if (!running) return;
+      retriedPosts = hydrated.posts || [];
+    }
+
+    const ready = [];
+    const newlyDeferred = [];
+    for (const post of unseen) {
+      if (requireFullReddit && needsRedditPost(post)) {
+        const existing = pendingById.get(post.redditId);
+        const lastAttemptMs = existing ? (Date.parse(existing.lastAttemptAt) || 0) : 0;
+        if (!existing || started - lastAttemptMs >= pendingRetryMs) {
+          newlyDeferred.push(post);
+        }
+      } else {
+        ready.push(post);
+      }
+    }
+    for (const post of retriedPosts) {
+      if (requireFullReddit && needsRedditPost(post)) {
+        newlyDeferred.push(post);
+      } else {
+        ready.push(post);
+      }
+    }
+
+    if (newlyDeferred.length) {
+      saveWatchPending(db, feed, newlyDeferred, startedIso);
+      log(
+        "warn",
+        `${newlyDeferred.length} ${newlyDeferred.length === 1 ? "Reddit-Beitrag ist" : "Reddit-Beiträge sind"} noch nicht vollständig abrufbar — zurückgestellt (wird automatisch erneut geprüft).`,
+      );
+    }
+
+    if (!ready.length) {
+      await maybeRepairStubs(config, started);
       markRun();
-      lastNote = "Keine neuen Feed-Einträge.";
+      const waiting = listWatchPending(db, feed).length;
+      lastNote = waiting
+        ? `Keine veröffentlichbaren Einträge (${waiting} warten auf vollständige Reddit-Daten).`
+        : "Keine neuen Feed-Einträge.";
       log("info", lastNote);
       return;
     }
 
-    rememberPosts(db, unseen);
+    rememberPosts(db, ready);
     const job = { cancel: false, events: [], summary: null };
     activeJob = job;
     try {
@@ -163,24 +299,36 @@ export function createWatch({
         job,
         body: {
           scope: "selected",
-          ids: unseen.map((post) => post.redditId),
+          ids: ready.map((post) => post.redditId),
           dryRun: false,
+          requireFullReddit,
         },
       });
       for (const event of job.events) log(event.kind, event.message);
-      const completed = handledPosts(unseen, summary, job.cancel);
-      if (completed.length) markWatchSeen(db, feed, completed, startedIso);
+      const completed = handledPosts(ready, summary, job.cancel);
+      if (completed.length) {
+        markWatchSeen(db, feed, completed, startedIso);
+        removeWatchPending(db, feed, completed.map((post) => post.redditId));
+      }
+      const deferredNow = deferredFromSummary(ready, summary);
+      if (deferredNow.length) {
+        saveWatchPending(db, feed, deferredNow, startedIso);
+      }
       if (job.cancel) {
         lastNote = "Prüfung abgebrochen.";
         log("warn", lastNote);
         return;
       }
       markRun();
-      lastNote = `${summary.posted} veröffentlicht, ${summary.skipped} übersprungen, ${summary.failed} fehlgeschlagen.`;
+      const waiting = listWatchPending(db, feed).length;
+      const waitNote = waiting ? `, ${waiting} zurückgestellt` : "";
+      lastNote = `${summary.posted} veröffentlicht, ${summary.skipped} übersprungen${waitNote}, ${summary.failed} fehlgeschlagen.`;
       log("ok", lastNote);
     } finally {
       activeJob = null;
     }
+
+    await maybeRepairStubs(config, started);
   }
 
   async function loop() {

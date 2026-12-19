@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mapListingChild, needsRedditPost, postsFromAtom, withRedditPost } from "./reddit.js";
+import { clearRedditToken, completeRedditPosts, mapListingChild, needsRedditPost, postsFromAtom, withRedditPost } from "./reddit.js";
 import { isPrivateAddress, isPublicImageUrl, readLimitedBuffer } from "./net.js";
 import {
   claim,
   getTransfer,
+  listRepairableTransfers,
+  listWatchPending,
   markTransferred,
   openStore,
   listCurrent,
@@ -14,7 +16,7 @@ import {
   writeMeta,
 } from "./store.js";
 import { createWatch, selectUnseenPosts } from "./watch.js";
-import { createRateState, runTransfer } from "./transfer.js";
+import { createRateState, runRepair, runTransfer } from "./transfer.js";
 import { limitsFromSite } from "./lemmy.js";
 import { parseFeed } from "./feed.js";
 import {
@@ -81,11 +83,13 @@ function job() {
 
 function fakeLemmy(overrides = {}) {
   const calls = [];
+  const edits = [];
   const comments = [];
   const rehosts = [];
   let searches = 0;
   const api = {
     calls,
+    edits,
     comments,
     rehosts,
     logins: 0,
@@ -101,6 +105,10 @@ function fakeLemmy(overrides = {}) {
     createPost: async (payload) => {
       calls.push(payload);
       return { id: calls.length, url: `https://lemmy.example/post/${calls.length}` };
+    },
+    editPost: async (payload) => {
+      edits.push(payload);
+      return { id: payload.postId, url: `https://lemmy.example/post/${payload.postId}` };
     },
     createComment: async (payload) => {
       comments.push(payload);
@@ -497,7 +505,12 @@ test("der Mitlauf merkt beim Erststart den Ausgangsstand und postet neue Einträ
   const feedUrl = "https://www.reddit.com/r/garten/new.rss";
   const initialOld = sample("t3_baseline", { createdUtc: 1700000000 });
   const pinned = sample("t3_pin", { stickied: true, createdUtc: 0 });
-  const zeroDateNew = sample("t3_zerodate", { createdUtc: 0, seenUtc: 0 });
+  const zeroDateFeed = {
+    ...sample("t3_tmp", { createdUtc: 0, seenUtc: 0 }),
+    redditId: "f_0123456789abcdef0123",
+    permalink: "https://blog.example/zero-date",
+    url: "https://blog.example/zero-date",
+  };
   const delayedNew = sample("t3_delayed", { createdUtc: Math.floor(now / 1000) - 7200, seenUtc: 0 });
   const seen = [];
   let feedItems = [initialOld, pinned];
@@ -518,6 +531,7 @@ test("der Mitlauf merkt beim Erststart den Ausgangsstand und postet neue Einträ
       return {
         posted: body.ids.length,
         skipped: 0,
+        deferred: 0,
         failed: 0,
         results: body.ids.map((id) => ({ redditId: id, action: "posted", title: id })),
       };
@@ -530,23 +544,23 @@ test("der Mitlauf merkt beim Erststart den Ausgangsstand und postet neue Einträ
     await new Promise((resolve) => setTimeout(resolve, 15));
     assert.deepEqual(seen, []);
 
-    feedItems = [initialOld, pinned, zeroDateNew, delayedNew];
+    feedItems = [initialOld, pinned, zeroDateFeed, delayedNew];
     for (let i = 0; i < 60 && seen.length < 2; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.deepEqual(seen, ["t3_zerodate", "t3_delayed"]);
+    assert.deepEqual(seen, ["f_0123456789abcdef0123", "t3_delayed"]);
 
     const ticksAfterPost = tickCount;
     for (let i = 0; i < 40 && tickCount < ticksAfterPost + 2; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.deepEqual(seen, ["t3_zerodate", "t3_delayed"]);
+    assert.deepEqual(seen, ["f_0123456789abcdef0123", "t3_delayed"]);
   } finally {
     watch.stop();
   }
 
-  assert.deepEqual(selectUnseenPosts(db, feedUrl, [initialOld, zeroDateNew, delayedNew, pinned]), []);
+  assert.deepEqual(selectUnseenPosts(db, feedUrl, [initialOld, zeroDateFeed, delayedNew, pinned]), []);
   const listed = listCurrent(db, { origin: "https://lemmy.example", community: "garten" });
-  assert.equal(listed.posts.some((post) => post.redditId === "t3_zerodate"), true);
-  rememberPosts(db, [sample("t3_zerodate", { title: "Neuer Titel" })]);
+  assert.equal(listed.posts.some((post) => post.redditId === "t3_delayed"), true);
+  rememberPosts(db, [sample("t3_delayed", { title: "Neuer Titel" })]);
   const again = listCurrent(db, { origin: "https://lemmy.example", community: "garten" });
-  assert.equal(again.posts.find((post) => post.redditId === "t3_zerodate").title, "Neuer Titel");
+  assert.equal(again.posts.find((post) => post.redditId === "t3_delayed").title, "Neuer Titel");
   assert.equal(again.batch, listed.batch);
   db.close();
 });
@@ -813,5 +827,231 @@ test("Galerie-Bilder werden nacheinander mit Bild-Rate-Limit kopiert", async () 
   assert.equal(summary.posted, 1);
   assert.equal(maxInFlight, 1);
   assert.ok(waits.some((ms) => ms >= 10000));
+  db.close();
+});
+
+test("Google-Alert-Links behalten vollen Permalink, bereinigen Titel und vermeiden doppelte Reddit-Links", () => {
+  const posts = postsFromAtom(`<feed><entry>
+    <id>tag:google.com,2013:googlealerts/feed:555</id>
+    <title>Digitaler Blackout : r/garten - Reddit</title>
+    <published>1970-01-01T00:00:00Z</published>
+    <updated>1970-01-01T00:00:00Z</updated>
+    <link href="https://www.google.com/url?rct=j&amp;sa=t&amp;url=https%3A%2F%2Fwww.reddit.com%2Fr%2Fgarten%2Fcomments%2Falert9%2Fdigitaler_blackout%2F&amp;usg=abc" />
+    <content type="html">Kurzes Snippet…</content>
+  </entry></feed>`, "Google Alert - site:reddit.com/r/garten");
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].redditId, "t3_alert9");
+  assert.equal(posts[0].title, "Digitaler Blackout");
+  assert.equal(posts[0].permalink, "https://www.reddit.com/r/garten/comments/alert9/digitaler_blackout/");
+  assert.equal(posts[0].url, "https://www.reddit.com/r/garten/comments/alert9/digitaler_blackout/");
+  const body = buildLemmyBody(posts[0], []);
+  assert.doesNotMatch(body, /\[link\]\(/);
+  assert.match(body, /Original: https:\/\/www\.reddit\.com\/r\/garten\/comments\/alert9\/digitaler_blackout\//);
+});
+
+test("completeRedditPosts lädt Beiträge per Reddit-OAuth-Batch-API nach, wenn Zugangsdaten vorhanden sind", async () => {
+  clearRedditToken();
+  const seenUrls = [];
+  const fakeFetch = async (url) => {
+    const href = String(url);
+    seenUrls.push(href);
+    if (href.includes("/api/v1/access_token")) {
+      return new Response(JSON.stringify({ access_token: "tok123", expires_in: 3600 }), { status: 200 });
+    }
+    if (href.includes("oauth.reddit.com/api/info")) {
+      return new Response(JSON.stringify({
+        data: {
+          children: [{
+            kind: "t3",
+            data: {
+              name: "t3_oa1",
+              subreddit: "garten",
+              title: "Voller OAuth-Titel",
+              author: "clara",
+              permalink: "/r/garten/comments/oa1/voller_oauth_titel/",
+              created_utc: 1797600000,
+              is_self: true,
+              url: "https://www.reddit.com/r/garten/comments/oa1/voller_oauth_titel/",
+              selftext: "Kompletter Text über OAuth.",
+            },
+          }],
+        },
+      }), { status: 200 });
+    }
+    throw new Error(`Unexpected fetch: ${href}`);
+  };
+  const thin = {
+    redditId: "t3_oa1",
+    subreddit: "Google Alert - site:reddit.com/r/garten",
+    title: "Stub - Reddit",
+    author: "[unbekannt]",
+    permalink: "https://www.reddit.com/comments/oa1/",
+    createdUtc: 0,
+    selftext: "Snippet…",
+    isSelf: true,
+    url: "https://www.reddit.com/comments/oa1/",
+    gallery: [],
+  };
+  const result = await completeRedditPosts([thin], {
+    config: { redditClientId: "cid", redditClientSecret: "csec", userAgent: "test-agent" },
+    fetchImpl: fakeFetch,
+  });
+  assert.equal(result.missed, 0);
+  assert.equal(result.posts[0].title, "Voller OAuth-Titel");
+  assert.equal(result.posts[0].author, "clara");
+  assert.equal(result.posts[0].selftext, "Kompletter Text über OAuth.");
+  assert.equal(needsRedditPost(result.posts[0]), false);
+  assert.ok(seenUrls.some((u) => u.includes("oauth.reddit.com/api/info")));
+  clearRedditToken();
+});
+
+test("unvollständige Reddit-Stubs werden bei requireFullReddit zurückgestellt und später automatisch nachgereicht", async () => {
+  const db = openStore(":memory:");
+  const feedUrl = "https://example.com/alerts/feed";
+  writeMeta(db, `watch:${feedUrl}`, String(Date.parse("2026-12-18T10:00:00Z")));
+
+  const stub = {
+    redditId: "t3_stub1",
+    subreddit: "Google Alert - site:reddit.com/r/garten",
+    title: "Blackout",
+    author: "[unbekannt]",
+    permalink: "https://www.reddit.com/r/garten/comments/stub1/blackout/",
+    createdUtc: 0,
+    selftext: "Abgeschnittenes Snippet…",
+    isSelf: true,
+    url: "https://www.reddit.com/r/garten/comments/stub1/blackout/",
+    gallery: [],
+    stickied: false,
+  };
+  const full = sample("t3_stub1", {
+    title: "Vollständiger Blackout-Beitrag",
+    author: "ada",
+    selftext: "Hier steht der komplette Reddit-Beitrag.",
+  });
+
+  saveScan(db, [stub]);
+  const lemmy = fakeLemmy();
+  const deferredTransfer = await runTransfer({
+    db,
+    config: config({ dryRun: false, requireFullReddit: true }),
+    job: job(),
+    body: { scope: "selected", ids: ["t3_stub1"], dryRun: false },
+    lemmy,
+    reddit: { completeRedditPosts: async (list) => ({ posts: list, missed: list.length }) },
+    pause: quiet,
+  });
+  assert.equal(deferredTransfer.posted, 0);
+  assert.equal(deferredTransfer.deferred, 1);
+  assert.equal(lemmy.calls.length, 0);
+
+  let clock = Date.parse("2026-12-18T20:00:00Z");
+  let tickNum = 0;
+  let hydratedReady = false;
+  const postedIds = [];
+
+  const watch = createWatch({
+    db,
+    getConfig: () => config({ feed: feedUrl, dryRun: false, requireFullReddit: true }),
+    now: () => clock,
+    intervalMs: 25,
+    pendingRetryMs: 30 * 60 * 1000,
+    fetchRss: async () => {
+      tickNum += 1;
+      return { posts: tickNum === 1 ? [stub] : [] };
+    },
+    hydratePosts: async (list) => ({
+      posts: hydratedReady ? list.map(() => full) : list,
+      missed: hydratedReady ? 0 : list.length,
+    }),
+    transfer: async ({ body }) => {
+      postedIds.push(...body.ids);
+      return {
+        posted: body.ids.length,
+        skipped: 0,
+        deferred: 0,
+        failed: 0,
+        results: body.ids.map((id) => ({ redditId: id, action: "posted", title: id })),
+      };
+    },
+  });
+
+  try {
+    watch.start();
+    for (let i = 0; i < 40 && tickNum < 1; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.deepEqual(postedIds, []);
+    assert.equal(listWatchPending(db, feedUrl).length, 1);
+
+    hydratedReady = true;
+    clock += 35 * 60 * 1000;
+    for (let i = 0; i < 60 && postedIds.length < 1; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(postedIds, ["t3_stub1"]);
+    assert.equal(listWatchPending(db, feedUrl).length, 0);
+  } finally {
+    watch.stop();
+  }
+  db.close();
+});
+
+test("runRepair aktualisiert bereits gepostete Stubs auf Lemmy per editPost", async () => {
+  const db = openStore(":memory:");
+  const stub = {
+    redditId: "t3_1yns1dx",
+    subreddit: "Google Alert - site:reddit.com/r/garten",
+    title: "Blackout - Reddit",
+    author: "[unbekannt]",
+    permalink: "https://www.reddit.com/comments/1yns1dx/",
+    createdUtc: 0,
+    score: 0,
+    numComments: 0,
+    nsfw: false,
+    spoiler: false,
+    stickied: false,
+    isSelf: true,
+    isGallery: false,
+    isVideo: false,
+    url: "https://www.reddit.com/comments/1yns1dx/",
+    selftext: "Snippet…",
+    thumbnail: "",
+    flair: "",
+    domain: "",
+    gallery: [],
+  };
+  saveScan(db, [stub]);
+  markTransferred(db, {
+    redditId: "t3_1yns1dx",
+    origin: "https://lemmy.example",
+    community: "garten",
+    lemmyPostId: 39506063,
+    lemmyUrl: "https://lemmy.example/post/39506063",
+  });
+
+  assert.equal(listRepairableTransfers(db, { origin: "https://lemmy.example", community: "garten" }).length, 1);
+
+  const full = sample("t3_1yns1dx", {
+    title: "Digitaler Blackout: Vollständiger Beitrag",
+    author: "ada",
+    selftext: "Der echte Reddit-Beitrag mit allen Infos.",
+  });
+  const lemmy = fakeLemmy();
+  const summary = await runRepair({
+    db,
+    config: config({ dryRun: false }),
+    job: job(),
+    body: { dryRun: false },
+    lemmy,
+    reddit: { completeRedditPosts: async () => ({ posts: [full], missed: 0 }) },
+    pause: quiet,
+  });
+
+  assert.equal(summary.repaired, 1);
+  assert.equal(summary.pending, 0);
+  assert.equal(summary.failed, 0);
+  assert.equal(lemmy.edits.length, 1);
+  assert.equal(lemmy.edits[0].postId, 39506063);
+  assert.equal(lemmy.edits[0].name, "Digitaler Blackout: Vollständiger Beitrag");
+  assert.match(lemmy.edits[0].body, /Der echte Reddit-Beitrag mit allen Infos\./);
+  assert.match(lemmy.edits[0].body, /r2l:t3_1yns1dx/);
+  assert.equal(listRepairableTransfers(db, { origin: "https://lemmy.example", community: "garten" }).length, 0);
   db.close();
 });

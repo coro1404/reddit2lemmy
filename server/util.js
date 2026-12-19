@@ -278,6 +278,7 @@ export function outboundUrl(post) {
   if (String(post.selftext || "").trim()) return null;
   const raw = String(post.url || "");
   if (!/^https?:\/\//i.test(raw)) return null;
+  if (redditPostUrl(raw)) return null;
   try {
     const url = new URL(raw);
     if (url.username || url.password) return null;
@@ -331,6 +332,7 @@ export function buildLemmyBody(post, galleryUrls = []) {
 
 function articleLink(post) {
   const raw = String(post?.url || "");
+  if (redditPostUrl(raw)) return "";
   try {
     const url = new URL(raw);
     if (url.username || url.password) return "";

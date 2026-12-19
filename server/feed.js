@@ -7,13 +7,14 @@ export async function fetchFeedPosts({
   feedUrl,
   userAgent,
   limit = 25,
+  config = {},
   shouldCancel = () => false,
 }) {
   if (shouldCancel()) return { posts: [], title: "" };
   const xml = await fetchFeedXml(feedUrl, safeHeader(userAgent, "macos:reddit2lemmy:1.0.0 (local migration tool)"));
   const { posts, title } = parseFeed(xml, feedUrl);
   const listed = posts.slice(0, Math.max(1, Math.min(200, Number(limit) || 25)));
-  const hydrated = await completeRedditPosts(listed, { userAgent, shouldCancel });
+  const hydrated = await completeRedditPosts(listed, { config, userAgent, shouldCancel });
   return { posts: hydrated.posts, title, missed: hydrated.missed };
 }
 

@@ -2,8 +2,8 @@ import { buildLemmyBody, canonicalCommunity, clip, clipTitle, formatUtc, isEntry
 import * as lemmyApi from "./lemmy.js";
 import { limitsFromSite } from "./lemmy.js";
 import * as redditApi from "./reddit.js";
-import { completeRedditPosts } from "./reddit.js";
-import { claim, getTransfer, markFailed, markTransferred, postsForTransfer, rememberPosts } from "./store.js";
+import { completeRedditPosts, needsRedditPost } from "./reddit.js";
+import { claim, getTransfer, listRepairableTransfers, markFailed, markTransferred, postsForTransfer, rememberPosts } from "./store.js";
 
 function log(job, kind, message, extra = {}) {
   job.events.push({ at: new Date().toISOString(), kind, message, ...extra });
@@ -91,8 +91,11 @@ export async function runTransfer({
   const dryRun = typeof body.dryRun === "boolean" ? body.dryRun : config.dryRun !== false;
   const rehost = typeof body.rehostImages === "boolean" ? body.rehostImages : config.rehostImages !== false;
   const includeComments = typeof body.includeComments === "boolean" ? body.includeComments : Boolean(config.includeComments);
+  const requireFullReddit = typeof body.requireFullReddit === "boolean"
+    ? body.requireFullReddit
+    : config.requireFullReddit !== false;
   const commentLimit = Math.max(0, Math.min(40, Number(body.commentLimit ?? config.commentLimit) || 0));
-  const summary = { posted: 0, wouldPost: 0, skipped: 0, failed: 0, results: [] };
+  const summary = { posted: 0, wouldPost: 0, skipped: 0, deferred: 0, failed: 0, results: [] };
   const seen = new Set();
   let remoteOk = true;
   let remoteWarned = false;
@@ -122,12 +125,16 @@ export async function runTransfer({
         }
       }
     }
-    const hydrated = await completeRedditPosts(posts, {
+    const hydrate = reddit.completeRedditPosts || completeRedditPosts;
+    const hydrated = await hydrate(posts, {
+      config,
       userAgent: config.userAgent,
       shouldCancel: () => job.cancel,
     });
     if (hydrated.missed) {
-      log(job, "warn", `${hydrated.missed} Reddit-Beiträge waren öffentlich nicht lesbar. Für sie bleibt der Feed-Text.`);
+      log(job, "warn", requireFullReddit
+        ? `${hydrated.missed} Reddit-Beiträge waren noch nicht vollständig abrufbar und werden zurückgestellt.`
+        : `${hydrated.missed} Reddit-Beiträge waren öffentlich nicht lesbar. Für sie bleibt der Feed-Text.`);
     }
     const ready = hydrated.posts;
     if (ready.some((post, index) => post !== posts[index])) rememberPosts(db, ready.filter((post, index) => post !== posts[index]));
@@ -294,6 +301,12 @@ export async function runTransfer({
         continue;
       }
 
+      if (requireFullReddit && needsRedditPost(post)) {
+        summaryNote(summary, post.redditId, "deferred", post.title);
+        log(job, "warn", `${label} · ${short} — noch kein vollständiger Reddit-Beitrag abrufbar, wird zurückgestellt.`, { redditId: post.redditId, title: post.title });
+        continue;
+      }
+
       const notes = [];
       const media = await prepareMedia(post, {
         rehost,
@@ -403,9 +416,190 @@ export async function runTransfer({
   } finally {
     job.summary = summary;
     if (!aborted) {
+      const deferredNote = summary.deferred ? `, ${summary.deferred} zurückgestellt` : "";
       log(job, summary.failed ? "warn" : "info", dryRun
-        ? `Trockenlauf fertig. ${summary.wouldPost} würden veröffentlicht, ${summary.skipped} übersprungen, ${summary.failed} nicht angefasst.`
-        : `Fertig. ${summary.posted} veröffentlicht, ${summary.skipped} übersprungen, ${summary.failed} fehlgeschlagen.`);
+        ? `Trockenlauf fertig. ${summary.wouldPost} würden veröffentlicht, ${summary.skipped} übersprungen${deferredNote}, ${summary.failed} nicht angefasst.`
+        : `Fertig. ${summary.posted} veröffentlicht, ${summary.skipped} übersprungen${deferredNote}, ${summary.failed} fehlgeschlagen.`);
+    }
+  }
+  return summary;
+}
+
+export async function runRepair({
+  db,
+  config,
+  job,
+  body = {},
+  lemmy = lemmyApi,
+  reddit = redditApi,
+  pause = defaultSleep,
+  rateState = null,
+}) {
+  const dryRun = typeof body.dryRun === "boolean" ? body.dryRun : config.dryRun !== false;
+  const rehost = typeof body.rehostImages === "boolean" ? body.rehostImages : config.rehostImages !== false;
+  const summary = { repaired: 0, wouldRepair: 0, pending: 0, failed: 0, results: [] };
+  let aborted = false;
+
+  try {
+    const target = targetFrom(config, dryRun);
+    if (!target) {
+      log(job, "warn", "Für die Nachbesserung werden Lemmy-Server und Community gebraucht.");
+      return summary;
+    }
+    const stubs = listRepairableTransfers(db, target);
+    if (!stubs.length) {
+      log(job, "info", "Keine unvollständigen übernommenen Beiträge gefunden.");
+      return summary;
+    }
+    log(job, "info", `Prüfe ${stubs.length} unvollständige ${stubs.length === 1 ? "Übernahme" : "Übernahmen"} auf vollständige Reddit-Daten.`);
+    const hydrate = reddit.completeRedditPosts || completeRedditPosts;
+    const hydrated = await hydrate(stubs, {
+      config,
+      userAgent: config.userAgent,
+      shouldCancel: () => job.cancel,
+    });
+    const ready = [];
+    for (let index = 0; index < stubs.length; index += 1) {
+      const full = hydrated.posts[index];
+      const stub = stubs[index];
+      if (!full || needsRedditPost(full)) {
+        summary.pending += 1;
+        summary.results.push({ redditId: stub.redditId, action: "pending", title: stub.title });
+        continue;
+      }
+      ready.push({ stub, full });
+    }
+    if (!ready.length) {
+      log(job, "info", `${summary.pending} unvollständige Beiträge sind noch nicht im Archiv/bei Reddit abrufbar.`);
+      return summary;
+    }
+
+    let jwt = "";
+    if (!dryRun) {
+      jwt = await lemmy.login({
+        server: target.origin,
+        username: config.lemmyUsername,
+        password: config.lemmyPassword,
+        totp: body.totp || "",
+        userAgent: config.userAgent,
+      });
+    }
+
+    let limits = limitsFromSite(null);
+    if (jwt && typeof lemmy.siteLimits === "function") {
+      try {
+        limits = await lemmy.siteLimits({ server: target.origin, jwt });
+      } catch {
+        /* Standardwerte bleiben aktiv. */
+      }
+    }
+    const limiter = (rateState || createRateState()).forOrigin(target.origin, limits);
+    const { gaps, lastCall } = limiter;
+    const kindLabel = { post: "Beiträge", image: "Bilder" };
+    const guarded = async (kind, fn) => {
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        if (lastCall[kind]) {
+          const wait = gaps[kind] - (Date.now() - lastCall[kind]);
+          if (wait > 0) {
+            if (wait >= 2000) log(job, "info", `Warte ${formatWait(wait)} wegen des Limits für ${kindLabel[kind]}.`);
+            await pause(wait);
+            if (job.cancel) throw cancelTransfer();
+          }
+        }
+        try {
+          const result = await fn();
+          lastCall[kind] = Date.now();
+          return result;
+        } catch (error) {
+          if (error?.code === "cancelled" || !isLemmyRateLimit(error) || attempt === 3) throw error;
+          const wait = Math.min(
+            20 * 60 * 1000,
+            Math.max(gaps[kind], Number(error.retryAfterMs) || 0, limits[kind].interval * 1000),
+          );
+          gaps[kind] = Math.max(gaps[kind], wait);
+          lastCall[kind] = Date.now();
+          log(job, "warn", `Lemmy begrenzt ${kindLabel[kind]}. Nächster Versuch in ${formatWait(wait)}.`);
+          await pause(wait);
+          if (job.cancel) throw cancelTransfer();
+        }
+      }
+      throw new Error("Lemmy begrenzt die Anfragen weiterhin.");
+    };
+
+    for (let index = 0; index < ready.length; index += 1) {
+      if (job.cancel) {
+        log(job, "warn", "Nachbesserung abgebrochen.");
+        break;
+      }
+      const { stub, full } = ready[index];
+      const label = `${index + 1} von ${ready.length}`;
+      const short = clip(full.title, 80);
+      const notes = [];
+      const media = await prepareMedia(full, {
+        rehost,
+        dryRun,
+        lemmy,
+        server: target.origin,
+        jwt,
+        userAgent: config.userAgent,
+        notes,
+        limitImage: (fn) => guarded("image", fn),
+      });
+      const name = clipTitle(full.title);
+      if (!name) {
+        summary.failed += 1;
+        summary.results.push({ redditId: stub.redditId, action: "failed", title: stub.redditId });
+        log(job, "error", `${label} · Leerer Titel.`);
+        continue;
+      }
+      const bodyText = buildLemmyBody({ ...full, selftext: full.selftext }, media.gallery);
+      if (dryRun) {
+        summary.wouldRepair += 1;
+        summary.results.push({ redditId: stub.redditId, action: "would-repair", title: full.title });
+        log(job, "dry", `${label} · ${short} — würde auf Lemmy (#${stub.lemmyPostId}) aktualisiert.`);
+        continue;
+      }
+      try {
+        const updated = await guarded("post", () => lemmy.editPost({
+          server: target.origin,
+          jwt,
+          postId: stub.lemmyPostId,
+          name,
+          url: media.url,
+          body: bodyText,
+          nsfw: full.nsfw,
+        }));
+        rememberPosts(db, [full]);
+        summary.repaired += 1;
+        summary.results.push({ redditId: stub.redditId, action: "repaired", title: full.title });
+        log(job, "ok", `${label} · ${short} — auf Lemmy aktualisiert.`, {
+          redditId: stub.redditId,
+          title: full.title,
+          url: updated.url || stub.lemmyUrl,
+        });
+      } catch (error) {
+        if (error?.code === "cancelled") {
+          log(job, "warn", "Nachbesserung abgebrochen.");
+          break;
+        }
+        summary.failed += 1;
+        summary.results.push({ redditId: stub.redditId, action: "failed", title: full.title });
+        log(job, "error", `${label} · ${short} — Aktualisierung fehlgeschlagen: ${error.message}`);
+      }
+    }
+  } catch (error) {
+    if (error?.code === "cancelled") {
+      log(job, "warn", "Nachbesserung abgebrochen.");
+    } else {
+      aborted = true;
+      throw error;
+    }
+  } finally {
+    job.summary = summary;
+    if (!aborted) {
+      log(job, summary.failed ? "warn" : "info", dryRun
+        ? `Nachbesserung (Trockenlauf): ${summary.wouldRepair} bereit, ${summary.pending} noch offen, ${summary.failed} Fehler.`
+        : `Nachbesserung fertig: ${summary.repaired} aktualisiert, ${summary.pending} noch offen, ${summary.failed} fehlgeschlagen.`);
     }
   }
   return summary;
@@ -416,6 +610,7 @@ function summaryNote(summary, redditId, action, title) {
   summary.results.push({ redditId, action, title: title || redditId });
   if (action === "posted") summary.posted += 1;
   else if (action === "would-post") summary.wouldPost += 1;
+  else if (action === "deferred") summary.deferred += 1;
   else if (action === "failed") summary.failed += 1;
   else summary.skipped += 1;
 }

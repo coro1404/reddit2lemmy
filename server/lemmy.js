@@ -152,6 +152,24 @@ export async function createPost({ server, jwt, communityId, name, url, body, ns
   return { id: post.id, url: post.ap_id || `${server}/post/${post.id}` };
 }
 
+export async function editPost({ server, jwt, postId, name, url, body, nsfw }) {
+  const payload = {
+    post_id: postId,
+    name,
+    nsfw: Boolean(nsfw),
+    body,
+  };
+  if (url) payload.url = url;
+  const json = await requestJson(new URL("/api/v3/post", server), {
+    method: "PUT",
+    headers: auth(jwt),
+    body: payload,
+  });
+  const post = json?.post_view?.post;
+  if (!post?.id) throw new Error("Lemmy hat die Aktualisierung des Beitrags nicht angenommen.");
+  return { id: post.id, url: post.ap_id || `${server}/post/${post.id}` };
+}
+
 export async function createComment({ server, jwt, postId, parentId = null, content }) {
   const payload = { content, post_id: postId };
   if (parentId) payload.parent_id = parentId;
